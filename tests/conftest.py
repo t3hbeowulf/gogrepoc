@@ -42,14 +42,14 @@ def mock_gog_session():
 def sample_game_item():
     """Create a sample game item for testing."""
     from modules.utils import AttrDict
-    
+
     item = AttrDict()
     item.id = '1234567890'
     item.title = 'test_game'
     item.folder_name = 'test_game'
     item.downloads = []
     item.extras = []
-    
+
     # Add a sample download
     download = AttrDict()
     download.name = 'setup_test_game_1.0.exe'
@@ -60,7 +60,7 @@ def sample_game_item():
     download.lang = 'English'  # GOG uses full language names, not codes
     download.type = 'installer'
     item.downloads.append(download)
-    
+
     # Add a sample extra
     extra = AttrDict()
     extra.name = 'manual.pdf'
@@ -71,7 +71,7 @@ def sample_game_item():
     extra.lang = ''
     extra.type = 'extra'
     item.extras.append(extra)
-    
+
     return item
 
 @pytest.fixture

@@ -11,7 +11,7 @@ You've started breaking down the large `gogrepoc.py` script into modular compone
 
 ### ✅ modules/utils.py (522 lines)
 - **Status**: Complete
-- **Contains**: 
+- **Contains**:
   - Constants (URLs, file paths, OS types, languages)
   - Logging setup and helper functions
   - AttrDict, ConditionalWriter classes
@@ -40,13 +40,13 @@ You've started breaking down the large `gogrepoc.py` script into modular compone
   - filter_downloads, filter_extras, filter_dlcs
 - **Fixed**: Added missing `pprint` and `requests` imports at the top
 
-### ⚠️ modules/commands.py (706 lines) 
+### ⚠️ modules/commands.py (706 lines)
 - **Status**: Incomplete - has placeholders
 - **Contains**:
   - cmd_login (lines 1-100) - appears complete
   - cmd_update (partially complete, starts around line 100)
   - cmd_import (has placeholder for remaining logic around line 600+)
-  - **Missing**: 
+  - **Missing**:
     - Full implementation of cmd_download (has "CMD_DOWNLOAD_PLACEHOLDER" comment)
     - cmd_verify
     - cmd_backup
@@ -80,7 +80,7 @@ if __name__ == "__main__":
     try:
         wakelock = utils.Wakelock()
         wakelock.take_wakelock()
-        
+
         args = process_argv(sys.argv)
         # Route to appropriate command
         if args.command == 'login':
@@ -88,7 +88,7 @@ if __name__ == "__main__":
         elif args.command == 'update':
             commands.cmd_update(...)
         # ... etc
-        
+
         utils.info('exiting...')
     except KeyboardInterrupt:
         utils.info('exiting...')

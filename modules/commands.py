@@ -40,7 +40,7 @@ from .utils import (
 )
 
 from .api import (
-    makeGOGSession, makeGitHubSession, request, request_head, fetch_chunk_tree, save_token
+    makeGOGSession, makeGitHubSession, request, request_head, fetch_chunk_tree, save_token, renew_token
 )
 
 from .manifest import (
@@ -53,16 +53,16 @@ from .manifest import (
 # For preallocation
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
-CREATE_NEW = 0x1    
+CREATE_NEW = 0x1
 OPEN_EXISTING = 0x3
 FILE_BEGIN = 0x0
 # Ideally move these to utils or cross-platform shim, but keeping here for now as they are used in cmd_download
 
 lock = threading.Lock()
 
-def cmd_login(username, password):
+def cmd_login(username, password, user_id=None):
     """Attempts to log into GOG Galaxy API and saves the resulting Token to disk."""
-    
+
     # Prompt for login/password if needed
     if username is None or password is None:
         info("You must use a GOG or GOG Galaxy account, Google/Discord sign-ins are not currently supported.")
@@ -70,10 +70,10 @@ def cmd_login(username, password):
         username = input("Username: ")
     if password is None:
         password = getpass.getpass()
-    
+
     # Use the exact same redirect_uri for both authorization and token requests
     redirect_uri = GOG_GALAXY_REDIRECT_URL + '?origin=client'
-    
+
     token_data = {
         'user': username,
         'passwd': password,
@@ -84,21 +84,21 @@ def cmd_login(username, password):
         'two_step_token': None,
         'login_code': None
     }
-    
+
     loginSession = makeGOGSession(loginSession=True)
-    
+
     # Fetch the auth url
     info("attempting Galaxy login as '{}' ...".format(token_data['user']))
-    
-    page_response = request(loginSession, GOG_AUTH_URL, 
+
+    page_response = request(loginSession, GOG_AUTH_URL,
                            args={'client_id': GOG_CLIENT_ID,
                                  'redirect_uri': redirect_uri,
                                  'response_type': 'code',
                                  'layout': 'client2'})
-    
+
     # Parse the login page
     etree = html5lib.parse(page_response.text, namespaceHTMLElements=False)
-    
+
     # Bail if we find a request for a reCAPTCHA in the login form
     loginForm = etree.find('.//form[@name="login"]')
     if (loginForm is None) or len(loginForm.findall('.//div[@class="g-recaptcha form__recaptcha"]')) > 0:
@@ -115,13 +115,13 @@ def cmd_login(username, password):
         except Exception:
             error("Could not parse entered URL. Try again later or report to the maintainer")
             return
-    
+
     # Extract the login token
     for elm in etree.findall('.//input'):
         if elm.attrib.get('id') == 'login__token':
             token_data['login_token'] = elm.attrib['value']
             break
-    
+
     if not token_data['login_code']:
         # Perform login
         page_response = request(loginSession, GOG_LOGIN_URL,
@@ -129,9 +129,9 @@ def cmd_login(username, password):
                                     'login[password]': token_data['passwd'],
                                     'login[login]': '',
                                     'login[_token]': token_data['login_token']})
-        
+
         etree = html5lib.parse(page_response.text, namespaceHTMLElements=False)
-        
+
         if 'totp' in page_response.url:
             token_data['totp_url'] = page_response.url
             for elm in etree.findall('.//input'):
@@ -148,11 +148,11 @@ def cmd_login(username, password):
             parsed = urlparse(page_response.url)
             query_parsed = parse_qs(parsed.query)
             token_data['login_code'] = query_parsed['code'][0]
-        
+
         # Handle TOTP authentication
         if token_data['totp_url'] is not None:
             token_data['totp_security_code'] = input("enter Authenticator security code: ")
-            
+
             page_response = request(loginSession, token_data['totp_url'],
                                   data={'two_factor_totp_authentication[token][letter_1]': token_data['totp_security_code'][0],
                                         'two_factor_totp_authentication[token][letter_2]': token_data['totp_security_code'][1],
@@ -166,11 +166,11 @@ def cmd_login(username, password):
                 parsed = urlparse(page_response.url)
                 query_parsed = parse_qs(parsed.query)
                 token_data['login_code'] = query_parsed['code'][0]
-        
+
         # Handle two-step authentication
         elif token_data['two_step_url'] is not None:
             token_data['two_step_security_code'] = input("enter two-step security code: ")
-            
+
             page_response = request(loginSession, token_data['two_step_url'],
                                   data={'second_step_authentication[token][letter_1]': token_data['two_step_security_code'][0],
                                         'second_step_authentication[token][letter_2]': token_data['two_step_security_code'][1],
@@ -182,7 +182,7 @@ def cmd_login(username, password):
                 parsed = urlparse(page_response.url)
                 query_parsed = parse_qs(parsed.query)
                 token_data['login_code'] = query_parsed['code'][0]
-    
+
     # Exchange code for token
     if token_data['login_code']:
         token_start = time.time()
@@ -196,7 +196,7 @@ def cmd_login(username, password):
                                      'redirect_uri': redirect_uri})
         token_json = token_response.json()
         token_json['expiry'] = token_start + token_json['expires_in']
-        save_token(token_json)
+        save_token(token_json, user_id=user_id)
         info('Galaxy login successful!')
     else:
         error('Galaxy login failed, verify your username/password and try again.')
@@ -209,29 +209,30 @@ def cmd_update(os_list, lang_list, skipknown, updateonly, partial, ids, skipids,
     known_ids = []
     known_titles = []
     i = 0
-    
+
     api_url  = GOG_ACCOUNT_URL
     api_url += "/getFilteredProducts"
- 
+
 
     gamesdb = load_manifest()
     save_partial = partial
     save_skipknown = skipknown
     save_updateonly = updateonly
-    
+
     if not gamesdb and not skipknown and not updateonly:
         partial = False;
-    
+
     if partial:
         skipknown = True;
         updateonly = True;
-    
+
     updateSession = makeGOGSession()
-    
+    renew_token(updateSession)  # Check and renew token if needed before making requests
+
     try:
         resumedb = load_resume_manifest()
         resumeprops = resumedb.pop()
-        needresume = resumemode != "noresume" and not resumeprops['complete']            
+        needresume = resumemode != "noresume" and not resumeprops['complete']
         try:
             resume_manifest_syntax_version = resumeprops['resume_manifest_syntax_version']
         except KeyError:
@@ -239,7 +240,7 @@ def cmd_update(os_list, lang_list, skipknown, updateonly, partial, ids, skipids,
         if resume_manifest_syntax_version != RESUME_MANIFEST_SYNTAX_VERSION:
             warn('Incompatible Resume Manifest Version Detected.')
             inp = None
-            
+
             while (inp not in ["D","d","A","a"]):
                 inp = input("(D)iscard incompatible manifest or (A)bort? (D/d/A/a): ")
 
@@ -253,11 +254,11 @@ def cmd_update(os_list, lang_list, skipknown, updateonly, partial, ids, skipids,
     except Exception:
         resumedb = None
         needresume = False
-    
+
     if (needresume):
         info('incomplete update detected, resuming...')
         save_os_list = os_list
-        os_list = resumeprops['os_list']        
+        os_list = resumeprops['os_list']
         save_lang_list = lang_list
         lang_list = resumeprops['lang_list']
         save_installers = installers
@@ -300,23 +301,23 @@ def cmd_update(os_list, lang_list, skipknown, updateonly, partial, ids, skipids,
         try:
             noChangeLogs = resumeprops['noChangeLogs']
         except KeyError:
-            noChangeLogs = False            
-            
+            noChangeLogs = False
+
         items = resumedb
         items_count = len(items)
         print_padding = len(str(items_count))
-        
-    else:    
+
+    else:
         # Make convenient list of known ids11
         for item in gamesdb:
             known_ids.append(item.id)
-                
-        idsOriginal = ids[:]       
+
+        idsOriginal = ids[:]
 
         for item in gamesdb:
             known_titles.append(item.title)
 
-            
+
         # Fetch shelf data
         done = False
         while not done:
@@ -325,7 +326,7 @@ def cmd_update(os_list, lang_list, skipknown, updateonly, partial, ids, skipids,
                 info('fetching game product data (page %d)...' % i)
             else:
                 info('fetching game product data (page %d / %d)...' % (i, json_data['totalPages']))
-            data_response = request(updateSession,api_url,args={'mediaType': media_type,'sortBy': 'title','page': str(i)})    
+            data_response = request(updateSession,api_url,args={'mediaType': media_type,'sortBy': 'title','page': str(i)})
 #            with open("text.html","w+",encoding='utf-8') as f:
 #                f.write(data_response.text)
             try:
@@ -354,8 +355,8 @@ def cmd_update(os_list, lang_list, skipknown, updateonly, partial, ids, skipids,
                 item.rating = item_json_data['rating']
                 item.has_updates = bool(item_json_data['updates'])
                 item.old_title = None
-                #mirror these so they appear at the top of the json entry 
-                item._title_mirror =  item.title  
+                #mirror these so they appear at the top of the json entry
+                item._title_mirror =  item.title
                 item._long_title_mirror = item.long_title
                 item._id_mirror =  item.id
 
@@ -369,11 +370,11 @@ def cmd_update(os_list, lang_list, skipknown, updateonly, partial, ids, skipids,
                             item.gog_data[key] = item_json_data[key]
                     except Exception:
                         item[key] = item_json_data[key]
-                
-                
+
+
                 if not done:
-                    if item.title not in skipids and str(item.id) not in skipids: 
-                        if ids: 
+                    if item.title not in skipids and str(item.id) not in skipids:
+                        if ids:
                             if (item.title  in ids or str(item.id) in ids):  # support by game title or gog id
                                 info('scanning found "{}" in product data!'.format(item.title))
                                 try:
@@ -387,36 +388,36 @@ def cmd_update(os_list, lang_list, skipknown, updateonly, partial, ids, skipids,
                                     done = True
                             else:
                                 continue
-                                
-                                
-                        if (not partial) or (updateonly and item.has_updates) or (skipknown and item.id not in known_ids):  
+
+
+                        if (not partial) or (updateonly and item.has_updates) or (skipknown and item.id not in known_ids):
                              items.append(item)
-                    else:        
+                    else:
                         info('skipping "{}" found in product data!'.format(item.title))
-                    
-                
+
+
             if i >= json_data['totalPages']:
                 done = True
-                    
-     
+
+
 
         if not idsOriginal and not updateonly and not skipknown:
             validIDs = [item.id for item in items]
             invalidItems = [itemID for itemID in known_ids if itemID not in validIDs and str(itemID) not in skipids]
-            if len(invalidItems) != 0: 
+            if len(invalidItems) != 0:
                 warn('old games in manifest. Removing ...')
                 for item in invalidItems:
                     warn('Removing id "{}" from manifest'.format(item))
                     item_idx = item_checkdb(item, gamesdb)
                     if item_idx is not None:
                         del gamesdb[item_idx]
-        
+
         if ids and not updateonly and not skipknown:
-            invalidTitles = [id for id in ids if id in known_titles]    
+            invalidTitles = [id for id in ids if id in known_titles]
             invalidIDs = [int(id) for id in ids if is_numeric_id(id) and int(id) in known_ids]
             invalids = invalidIDs + invalidTitles
             if invalids:
-                formattedInvalids =  ', '.join(map(str, invalids))        
+                formattedInvalids =  ', '.join(map(str, invalids))
                 warn(' game id(s) from {%s} were in your manifest but not your product data ' % formattedInvalids)
                 titlesToIDs = [(game.id,game.title) for game in gamesdb if game.title in invalidTitles]
                 for invalidID in invalidIDs:
@@ -431,7 +432,7 @@ def cmd_update(os_list, lang_list, skipknown, updateonly, partial, ids, skipids,
                         del gamesdb[item_idx]
                 save_manifest(gamesdb)
 
-                        
+
         # bail if there's nothing to do
         if len(items) == 0:
             if partial:
@@ -443,40 +444,40 @@ def cmd_update(os_list, lang_list, skipknown, updateonly, partial, ids, skipids,
             else:
                 warn('nothing to do')
             if idsOriginal:
-                formattedIds =  ', '.join(map(str, idsOriginal))        
+                formattedIds =  ', '.join(map(str, idsOriginal))
                 warn('with game id(s) from {%s}' % formattedIds)
             return
-            
-            
+
+
         items_count = len(items)
         print_padding = len(str(items_count))
         if not idsOriginal and not updateonly and not skipknown:
             info('found %d games !!%s' % (items_count, '!'*int(items_count/100)))  # teehee
-            if skipids: 
-                formattedSkipIds =  ', '.join(map(str, skipids))        
+            if skipids:
+                formattedSkipIds =  ', '.join(map(str, skipids))
                 info('not including game id(s) from {%s}' % formattedSkipIds)
-            
-            
+
+
     # fetch item details
     i = 0
     resumedb = sorted(items, key=lambda item: item.title)
     resumeprop = {'resume_manifest_syntax_version':RESUME_MANIFEST_SYNTAX_VERSION,'os_list':os_list,'lang_list':lang_list,'installers':installers,'strict':strict,'complete':False,'skipknown':skipknown,'partial':partial,'updateonly':updateonly,'strictDupe':strictDupe,'strictDownloadsUpdate':strictDownloadsUpdate,'strictExtrasUpdate':strictExtrasUpdate,'md5xmls':md5xmls,'noChangeLogs':noChangeLogs}
     resumedb.append(resumeprop)
-    save_resume_manifest(resumedb)                    
-    
+    save_resume_manifest(resumedb)
+
     resumedbInitLength = len(resumedb)
     for item in sorted(items, key=lambda item: item.title):
         api_url  = GOG_ACCOUNT_URL
         api_url += "/gameDetails/{}.json".format(item.id)
-        
-        
+
+
 
         i += 1
         info("(%*d / %d) fetching game details for %s..." % (print_padding, i, items_count, item.title))
 
         try:
             response = request(updateSession,api_url)
-            
+
             item_json_data = response.json()
 
             item.bg_url = item_json_data['backgroundImage']
@@ -488,7 +489,7 @@ def cmd_update(os_list, lang_list, skipknown, updateonly, partial, ids, skipids,
                 try:
                     pserial = item.serial
                     if (len(pserial) % 2): #0dd
-                        pserial=pserial+"\x00" 
+                        pserial=pserial+"\x00"
                     pserial = bytes(pserial,"UTF-8")
                     pserial = pserial.decode("UTF-16")
                     if pserial.isprintable():
@@ -530,15 +531,15 @@ def cmd_update(os_list, lang_list, skipknown, updateonly, partial, ids, skipids,
                         item[key] = item_json_data[key]
             # parse json data for downloads/extras/dlcs
             filter_downloads(item.downloads, item_json_data['downloads'], lang_list, os_list,md5xmls,updateSession)
-            filter_downloads(item.galaxyDownloads, item_json_data['galaxyDownloads'], lang_list, os_list,md5xmls,updateSession)                
+            filter_downloads(item.galaxyDownloads, item_json_data['galaxyDownloads'], lang_list, os_list,md5xmls,updateSession)
             filter_extras(item.extras, item_json_data['extras'],md5xmls,updateSession)
             filter_dlcs(item, item_json_data['dlcs'], lang_list, os_list,md5xmls,updateSession)
-            
-            
+
+
             #Indepent Deduplication to make sure there are no doubles within galaxyDownloads or downloads to avoid weird stuff with the comprehention.
-            item.downloads = deDuplicateList(item.downloads,{},strictDupe)  
-            item.galaxyDownloads = deDuplicateList(item.galaxyDownloads,{},strictDupe) 
-            
+            item.downloads = deDuplicateList(item.downloads,{},strictDupe)
+            item.galaxyDownloads = deDuplicateList(item.galaxyDownloads,{},strictDupe)
+
             item.sharedDownloads = [x for x in item.downloads if x in item.galaxyDownloads]
             if (installers=='galaxy'):
                 item.downloads = []
@@ -546,15 +547,15 @@ def cmd_update(os_list, lang_list, skipknown, updateonly, partial, ids, skipids,
                 item.downloads = [x for x in item.downloads if x not in item.sharedDownloads]
             if (installers=='standalone'):
                 item.galaxyDownloads = []
-            else:        
+            else:
                 item.galaxyDownloads = [x for x in item.galaxyDownloads if x not in item.sharedDownloads]
-                            
-            existingItems = {}                
-            item.downloads = deDuplicateList(item.downloads,existingItems,strictDupe)  
-            item.galaxyDownloads = deDuplicateList(item.galaxyDownloads,existingItems,strictDupe) 
-            item.sharedDownloads = deDuplicateList(item.sharedDownloads,existingItems,strictDupe)                 
+
+            existingItems = {}
+            item.downloads = deDuplicateList(item.downloads,existingItems,strictDupe)
+            item.galaxyDownloads = deDuplicateList(item.galaxyDownloads,existingItems,strictDupe)
+            item.sharedDownloads = deDuplicateList(item.sharedDownloads,existingItems,strictDupe)
             item.extras = deDuplicateList(item.extras,existingItems,strictDupe)
-            
+
             # update gamesdb with new item
             item_idx = item_checkdb(item.id, gamesdb)
             if item_idx is not None:
@@ -565,11 +566,11 @@ def cmd_update(os_list, lang_list, skipknown, updateonly, partial, ids, skipids,
         except Exception:
             warn("The handled exception was:")
             log_exception('error')
-            warn("End exception report.")        
-        resumedb.remove(item)    
+            warn("End exception report.")
+        resumedb.remove(item)
         if (updateonly or skipknown or (resumedbInitLength - len(resumedb)) % RESUME_SAVE_THRESHOLD == 0):
-            save_manifest(gamesdb)                
-            save_resume_manifest(resumedb)                
+            save_manifest(gamesdb)
+            save_resume_manifest(resumedb)
 
     global_dupes = []
     sorted_gamesdb =  sorted(gamesdb, key = lambda game : game.title)
@@ -582,15 +583,15 @@ def cmd_update(os_list, lang_list, skipknown, updateonly, partial, ids, skipids,
                 index = index + 1
             if len(dupes) > 1:
                 global_dupes.extend(dupes)
-            
+
     for dupe in global_dupes:
         dupe.folder_name = dupe.title + "_" + str(dupe.id)
     #Store stuff in the DB in alphabetical order
     sorted_gamesdb =  sorted(gamesdb, key = lambda game : game.title)
     # save the manifest to disk
     save_manifest(sorted_gamesdb,update_md5_xml=md5xmls,delete_md5_xml=md5xmls)
-    resumeprop['complete'] = True    
-    save_resume_manifest(resumedb) 
+    resumeprop['complete'] = True
+    save_resume_manifest(resumedb)
     if (needresume):
         info('resume completed')
         if (resumemode != 'onlyresume'):
@@ -618,13 +619,13 @@ def cmd_import(src_dir, dest_dir,os_list,lang_list,skipextras,skipids,ids,skipga
     valid_langs = []
     for lang in lang_list:
         valid_langs.append(LANG_TABLE[lang])
-        
+
     for game in gamesdb:
         try:
             _ = game.galaxyDownloads
         except AttributeError:
             game.galaxyDownloads = []
-            
+
         try:
             a = game.sharedDownloads
         except AttributeError:
@@ -648,8 +649,8 @@ def cmd_import(src_dir, dest_dir,os_list,lang_list,skipextras,skipids,ids,skipga
             sharedDownloads = []
         if skipextras:
             extras = []
-                        
-            
+
+
         if ids and not (game.title in ids) and not (str(game.id) in ids):
             continue
         if game.title in skipids or str(game.id) in skipids:
@@ -673,13 +674,13 @@ def cmd_import(src_dir, dest_dir,os_list,lang_list,skipextras,skipids,ids,skipga
                         items[(game.folder_name,game_item.name)] = entry
                         md5_info[game_item.md5] = items
                         size_info[game_item.size] = md5_info
-        #Note that Extras currently have unusual Lang / OS entries that are also accepted.  
+        #Note that Extras currently have unusual Lang / OS entries that are also accepted.
         valid_langs_extras = valid_langs + [u'']
         valid_os_extras = os_list + [u'extra']
         for extra_item in extras:
             if extra_item.md5 is not None:
                 if extra_item.lang in valid_langs_extras:
-                    if extra_item.os_type in valid_os_extras:            
+                    if extra_item.os_type in valid_os_extras:
                         try:
                             md5_info = size_info[extra_item.size]
                         except KeyError:
@@ -695,7 +696,7 @@ def cmd_import(src_dir, dest_dir,os_list,lang_list,skipextras,skipids,ids,skipga
                         items[(game.folder_name,extra_item.name)] = entry
                         md5_info[extra_item.md5] = items
                         size_info[extra_item.size] = md5_info
-        
+
     info("searching for files within '%s'" % src_dir)
     file_list = []
     for (root, dirnames, filenames) in os.walk(src_dir):
@@ -817,7 +818,7 @@ def cmd_trash(cleandir,installers,images,dryrun):
 
 def cmd_backup(src_dir, dest_dir,skipextras,os_list,lang_list,ids,skipids,skipgalaxy,skipstandalone,skipshared):
     gamesdb = load_manifest()
-    
+
     for game in gamesdb:
         try:
             _ = game.folder_name
@@ -827,45 +828,45 @@ def cmd_backup(src_dir, dest_dir,skipextras,os_list,lang_list,ids,skipids,skipga
     info('finding all known files in the manifest')
     for game in sorted(gamesdb, key=lambda g: g.folder_name):
         touched = False
-        
+
         try:
             _ = game.galaxyDownloads
         except AttributeError:
             game.galaxyDownloads = []
-            
+
         try:
             a = game.sharedDownloads
         except AttributeError:
             game.sharedDownloads = []
-        
+
 
         if skipextras:
             game.extras = []
-            
-        if skipstandalone: 
+
+        if skipstandalone:
             game.downloads = []
-            
+
         if skipgalaxy:
             game.galaxyDownloads = []
-            
+
         if skipshared:
             game.sharedDownloads = []
-            
+
         if ids and not (game.title in ids) and not (str(game.id) in ids):
             continue
         if game.title in skipids or str(game.id) in skipids:
             continue
-    
-                        
+
+
         downloadsOS = [game_item for game_item in game.downloads if game_item.os_type in os_list]
         game.downloads = downloadsOS
-        
+
         downloadsOS = [game_item for game_item in game.galaxyDownloads if game_item.os_type in os_list]
         game.galaxyDownloads = downloadsOS
-        
+
         downloadsOS = [game_item for game_item in game.sharedDownloads if game_item.os_type in os_list]
         game.sharedDownloads = downloadsOS
-                
+
 
         valid_langs = []
         for lang in lang_list:
@@ -873,19 +874,19 @@ def cmd_backup(src_dir, dest_dir,skipextras,os_list,lang_list,ids,skipids,skipga
 
         downloadslangs = [game_item for game_item in game.downloads if game_item.lang in valid_langs]
         game.downloads = downloadslangs
-        
+
         downloadslangs = [game_item for game_item in game.galaxyDownloads if game_item.lang in valid_langs]
         game.galaxyDownloads = downloadslangs
 
         downloadslangs = [game_item for game_item in game.sharedDownloads if game_item.lang in valid_langs]
         game.sharedDownloads = downloadslangs
-        
-        
+
+
         for itm in game.downloads + game.galaxyDownloads + game.sharedDownloads + game.extras:
             if itm.name is None:
                 continue
-                
-                
+
+
 
             src_game_dir = os.path.join(src_dir, game.folder_name)
             src_file = os.path.join(src_game_dir, itm.name)
@@ -914,7 +915,7 @@ def cmd_clean(cleandir, dryrun):
     items_by_title = {}
     total_size = 0  # in bytes
     have_cleaned = False
-    
+
 
     # make convenient dict with title/dirname as key
     for item in items:
@@ -946,15 +947,15 @@ def cmd_clean(cleandir, dryrun):
                 # dir is valid game folder, check its files
                 expected_filenames = []
                 for game_item in items_by_title[cur_dir].downloads + items_by_title[cur_dir].galaxyDownloads + items_by_title[cur_dir].sharedDownloads + items_by_title[cur_dir].extras:
-                    try:                    
+                    try:
                         _ = game_item.force_change
                     except AttributeError:
                         game_item.force_change = False
-                    try:                    
+                    try:
                         _ = game_item.updated
                     except AttributeError:
                         game_item.updated = None
-                    try:                    
+                    try:
                         _ = game_item.old_updated
                     except AttributeError:
                         game_item.old_updated = None
@@ -977,7 +978,7 @@ def cmd_clean(cleandir, dryrun):
                                 file_size = os.path.getsize(file_to_move)
                                 move_with_increment_on_clash(file_to_move, os.path.join(dest_dir,cur_dir_file))
                                 have_cleaned = True
-                                total_size += file_size                                
+                                total_size += file_size
                             except Exception as e:
                                 error(str(e))
                                 error("could not move to destination '{}'".format(os.path.join(dest_dir,cur_dir_file)))
@@ -1001,7 +1002,7 @@ def cmd_clean(cleandir, dryrun):
                             except Exception as e:
                                 error(str(e))
                                 error("could not move to destination '{}'".format(os.path.join(dest_dir,cur_dir_file)))
-                      
+
     if have_cleaned:
         info('')
         info('total size of newly orphaned files: {}'.format(pretty_size(total_size)))
@@ -1052,7 +1053,7 @@ def cmd_verify(verifdir):
                 invalid_items.append(item.title)
                 info('{} "{}": File size mismatch'.format(item.title, item_file.name))
                 break  # size mismatch isn't going to get better
-                
+
             # check for executable bits for galaxy zips
             if 'galaxy' in item_file.name.lower() and item_file.name.endswith('.zip'):
                 info('{}: Checking zip "{}"...'.format(item.title, item_file.name))

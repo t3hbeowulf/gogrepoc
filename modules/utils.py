@@ -95,17 +95,24 @@ ORPHAN_FILE_EXCLUDE_LIST = ['gogrepo.py', 'gogrepoc.py', 'gogrepo.config', 'pylr
 WINDOWS_PREALLOCATION_FS = ["NTFS"]
 POSIX_PREALLOCATION_FS = ["ext4", "btrfs", "xfs", "ocfs2", "gfs2", "tmpfs"]
 
-
 # Long path handling for Windows
 if platform.system() == "Windows":
     uLongPathPrefix = u"\\\\?\\"
     import ctypes.wintypes
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
     FILE_BEGIN = 0
     OPEN_EXISTING = 3
     CREATE_NEW = 1
-
-GENERIC_READ = 0x80000000
-GENERIC_WRITE = 0x40000000
+else:
+    # Non-Windows systems don't need long path prefix
+    uLongPathPrefix = u""
+    # Dummy values for non-Windows systems (these constants won't be used)
+    GENERIC_READ = 0
+    GENERIC_WRITE = 0
+    FILE_BEGIN = 0
+    OPEN_EXISTING = 0
+    CREATE_NEW = 0
 
 # Setup Logging
 rootLogger = logging.getLogger('')
